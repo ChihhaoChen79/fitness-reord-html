@@ -10,6 +10,7 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%8F%8B%3C/text%3E%3C/svg%3E">
 <title>健身訓練追蹤</title>
 <script src="vendor/chart.umd.js"></script>
+<script src="lib/lift-analysis.js"></script>
 <style>
   /* ---- 輕量工具類（取代 Tailwind CDN，避免執行時需要網路連線） ---- */
   .flex{display:flex} .grid{display:grid} .grid-cols-6{grid-template-columns:repeat(6,minmax(0,1fr))}
@@ -78,6 +79,9 @@
   .toast{ background:var(--card); color:var(--text); border:1px solid var(--border); border-radius:14px; padding:12px 18px; box-shadow:0 8px 24px rgba(0,0,0,.18); font-size:14px; max-width:90%; text-align:center; }
   .set-row input{ text-align:center; }
   .fab{ position:fixed; right:16px; bottom:calc(80px + env(safe-area-inset-bottom)); z-index:30; }
+  .video-wrap{ position:relative; background:#000; border-radius:12px; overflow:hidden; }
+  .video-wrap video{ width:100%; display:block; }
+  .video-wrap canvas{ position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
 </style>
 </head>
 <body>
@@ -98,6 +102,9 @@
     </button>
     <button onclick="App.setTab('history')" data-navtab="history" class="navbtn py-2 flex flex-col items-center gap-0.5">
       <span class="text-lg">🗂️</span><span class="text-2xs">紀錄</span>
+    </button>
+    <button onclick="App.setTab('analysis')" data-navtab="analysis" class="navbtn py-2 flex flex-col items-center gap-0.5">
+      <span class="text-lg">🎥</span><span class="text-2xs">分析</span>
     </button>
     <button onclick="App.setTab('stats')" data-navtab="stats" class="navbtn py-2 flex flex-col items-center gap-0.5">
       <span class="text-lg">📈</span><span class="text-2xs">統計</span>
@@ -277,8 +284,8 @@ function formatSetSummary(trackingType, set){
 
 /* ============================== IndexedDB ============================== */
 const DB_NAME = 'fitnessTrackerDB';
-const DB_VERSION = 3;
-const STORES = ['exercises','templates','records','bodyMetrics','tags','students','aiSuggestions'];
+const DB_VERSION = 4;
+const STORES = ['exercises','templates','records','bodyMetrics','tags','students','aiSuggestions','videoAnalyses'];
 let dbInstance = null;
 
 function openDB(){
@@ -515,7 +522,7 @@ function incrementAiUsage(){
 const State = {
   tab: 'home',
   settings: loadSettings(),
-  exercises: [], templates: [], tags: [], records: [], bodyMetrics: [], students: [], aiSuggestions: [],
+  exercises: [], templates: [], tags: [], records: [], bodyMetrics: [], students: [], aiSuggestions: [], videoAnalyses: [],
   currentProfileId: loadCurrentProfileId(),
   geminiApiKey: loadGeminiApiKey(),
   exercisesView: { category:'全部', equipment:'全部', search:'', viewMode:'all', subview:'list', editId:null },
@@ -523,6 +530,7 @@ const State = {
   historyView: { subview:'list', openId:null, editBuffer:null },
   statsView: { range:'all', exerciseId:null, volumeScope:'exercise' },
   studentsView: { subview:'list', editId:null },
+  analysisView: { subview:'list', lift:'squat', openId:null, run:null },
   session: null,
   sessionTimerHandle: null,
   pendingExercisePicker: null, // callback for picker modal
@@ -583,8 +591,8 @@ App.init = async function(){
 };
 
 App.reloadAll = async function(){
-  const [exercises, templates, tags, records, bodyMetrics, students, aiSuggestions] = await Promise.all([
-    dbGetAll('exercises'), dbGetAll('templates'), dbGetAll('tags'), dbGetAll('records'), dbGetAll('bodyMetrics'), dbGetAll('students'), dbGetAll('aiSuggestions')
+  const [exercises, templates, tags, records, bodyMetrics, students, aiSuggestions, videoAnalyses] = await Promise.all([
+    dbGetAll('exercises'), dbGetAll('templates'), dbGetAll('tags'), dbGetAll('records'), dbGetAll('bodyMetrics'), dbGetAll('students'), dbGetAll('aiSuggestions'), dbGetAll('videoAnalyses')
   ]);
   State.exercises = exercises.sort((a,b)=>a.name.localeCompare(b.name,'zh-Hant'));
   State.templates = templates.sort((a,b)=> new Date(b.updatedAt)-new Date(a.updatedAt));
@@ -593,6 +601,7 @@ App.reloadAll = async function(){
   State.bodyMetrics = bodyMetrics.sort((a,b)=> new Date(b.recordedAt)-new Date(a.recordedAt));
   State.students = students.sort((a,b)=>a.name.localeCompare(b.name,'zh-Hant'));
   State.aiSuggestions = aiSuggestions.sort((a,b)=> new Date(b.createdAt)-new Date(a.createdAt));
+  State.videoAnalyses = videoAnalyses.sort((a,b)=> new Date(b.createdAt)-new Date(a.createdAt));
   if (!getAllProfiles().some(p => p.id === State.currentProfileId)){
     State.currentProfileId = 'self';
     saveCurrentProfileId('self');
@@ -628,6 +637,9 @@ function bodyMetricsForCurrentProfile(){
 }
 function aiSuggestionsForCurrentProfile(){
   return State.aiSuggestions.filter(s => (s.profileId || 'self') === State.currentProfileId);
+}
+function analysesForCurrentProfile(){
+  return State.videoAnalyses.filter(a => (a.profileId || 'self') === State.currentProfileId);
 }
 App.setCurrentProfile = function(id){
   State.currentProfileId = id;
@@ -669,8 +681,15 @@ App.showConfirm = function(message, title, okText, cancelText){
 };
 
 /* ============================== Nav ============================== */
-App.setTab = function(tab){
+App.setTab = async function(tab){
   if (State.session){ App.toast('請先完成或取消目前的訓練'); return; }
+  if (State.analysisView.run){
+    const ok = await App.showConfirm('分析正在進行中，確定要離開嗎？目前的分析進度將會取消。', '取消分析', '離開並取消', '繼續等待');
+    if (!ok) return;
+    if (State.analysisView.run.controller) State.analysisView.run.controller.abort();
+    State.analysisView.run = null;
+  }
+  if (State.tab === 'analysis' && tab !== 'analysis') App.teardownAnalysisPlayer();
   State.tab = tab;
   App.render();
 };
@@ -680,7 +699,7 @@ App.render = function(){
   const studentsBtn = document.querySelector('[data-navtab="students"]');
   if (studentsBtn) studentsBtn.style.display = State.settings.coachMode ? '' : 'none';
   const navGrid = document.getElementById('bottomnavGrid');
-  if (navGrid) navGrid.style.gridTemplateColumns = `repeat(${State.settings.coachMode ? 7 : 6}, minmax(0,1fr))`;
+  navGrid && (navGrid.style.gridTemplateColumns = `repeat(${(State.settings.coachMode ? 7 : 6) + 1}, minmax(0,1fr))`);
 
   document.querySelectorAll('.navbtn').forEach(b=>{
     const active = b.dataset.navtab === State.tab && !State.session;
@@ -699,12 +718,14 @@ App.render = function(){
     case 'templates': html = renderTemplatesTab(); break;
     case 'students': html = renderStudentsTab(); break;
     case 'history': html = renderHistoryTab(); break;
+    case 'analysis': html = renderAnalysisTab(); break;
     case 'stats': html = renderStatsTab(); break;
     case 'settings': html = renderSettingsTab(); break;
     default: html = renderHome();
   }
   app.innerHTML = html;
   if (State.tab === 'stats') App.initStatsCharts();
+  if (State.tab === 'analysis' && State.analysisView.subview === 'results') App.initAnalysisPlayer();
 };
 
 /* ============================== Layout helper ============================== */
@@ -1427,6 +1448,10 @@ App.deleteStudent = async function(id){
   for (const r of recs) await dbDelete('records', r.id);
   const bms = State.bodyMetrics.filter(m => m.profileId === id);
   for (const m of bms) await dbDelete('bodyMetrics', m.id);
+  const sugs = State.aiSuggestions.filter(s => s.profileId === id);
+  for (const s of sugs) await dbDelete('aiSuggestions', s.id);
+  const analyses = State.videoAnalyses.filter(a => a.profileId === id);
+  for (const a of analyses) await dbDelete('videoAnalyses', a.id);
   if (State.currentProfileId === id) App.setCurrentProfile('self');
   await App.reloadAll();
   App.toast('已刪除學員');
@@ -2096,8 +2121,12 @@ function renderHistoryDetail(id){
         <button onclick="App.histToggleComplete(${idx},${si})" class="w-8 h-8 rounded-lg shrink-0" style="background:${st.completed?'var(--primary)':'var(--input-bg)'}; border:1px solid var(--border); color:${st.completed?'#fff':'var(--text2)'}">✓</button>
       </div>
     `).join('');
+    const linkedAnalysis = State.videoAnalyses.find(a => a.link && a.link.recordId===r.id && a.link.exerciseId===se.exerciseId);
     return `<div class="card p-3 mb-3">
-      <div class="font-bold text-sm mb-2">${escapeHtml(se.exerciseNameSnapshot)}${se.variant?` · ${se.variant}`:''}</div>
+      <div class="flex justify-between items-center mb-2">
+        <div class="font-bold text-sm">${escapeHtml(se.exerciseNameSnapshot)}${se.variant?` · ${se.variant}`:''}</div>
+        ${linkedAnalysis ? `<button class="chip" style="padding:3px 10px;" onclick="App.openAnalysisFromHistory('${linkedAnalysis.id}')">🎥 有分析</button>` : ''}
+      </div>
       ${setsHtml}
       ${se.notes ? `<div class="text-xs mt-2" style="color:var(--text2)">備註：${escapeHtml(se.notes)}</div>` : ''}
     </div>`;
@@ -2134,6 +2163,500 @@ App.deleteRecord = async function(id){
   await dbDelete('records', id);
   await App.reloadAll();
   App.backToHistoryList();
+};
+
+/* ============================== 動作分析分頁（深蹲／硬舉影片分析） ============================== */
+const LIFT_LABELS = { squat:'深蹲', deadlift:'硬舉' };
+const ANGLE_CHART_COLORS = { hip:'#6366f1', knee:'#f97316', ankle:'#22c55e', back:'#ec4899' };
+let analysisPlayer = null; // 模組層級，不放進 State：存放 live 的 video/canvas/chart 控制代碼
+let pendingVideoFile = null; // 使用者剛選好、還沒分析的影片檔
+let wakeLockHandle = null;
+
+function typedToPlainRounded(arr, decimals){
+  const m = Math.pow(10, decimals);
+  const out = new Array(arr.length);
+  for (let i=0;i<arr.length;i++){ const v = arr[i]; out[i] = (v===undefined||Number.isNaN(v)) ? null : Math.round(v*m)/m; }
+  return out;
+}
+function buildSkeletonFromResult(res){
+  const n = res.t.length;
+  const skeleton = {};
+  LiftAnalysis.SKELETON_CHAIN.forEach(joint => {
+    const xs = new Array(n), ys = new Array(n);
+    for (let f=0; f<n; f++){
+      const [x,y] = LiftAnalysis.landmarkAt(res, f, joint);
+      xs[f] = Number.isNaN(x) ? null : Math.round(x);
+      ys[f] = Number.isNaN(y) ? null : Math.round(y);
+    }
+    skeleton[joint] = { x: xs, y: ys };
+  });
+  return skeleton;
+}
+
+function renderAnalysisTab(){
+  const v = State.analysisView;
+  if (v.run) return renderAnalysisProgress();
+  if (v.subview === 'new') return renderAnalysisNewForm();
+  if (v.subview === 'results') return renderAnalysisResults(v.openId);
+  return renderAnalysisList();
+}
+function renderAnalysisProgress(){
+  return pageWrap('分析中', '', `
+    <div class="card p-4 mb-4 text-center">
+      <div class="text-sm mb-3" style="color:var(--text2)">正在分析影片，請勿切換 App 或鎖定螢幕</div>
+      <div id="analysisProgressText" class="text-lg font-bold mb-3">準備中…</div>
+      <div style="background:var(--input-bg); border-radius:999px; height:10px; overflow:hidden;">
+        <div id="analysisProgressBar" style="background:var(--primary); height:100%; width:0%; transition:width .2s;"></div>
+      </div>
+    </div>
+    <button class="btn btn-danger w-full" onclick="App.cancelAnalysisRun()">取消分析</button>
+  `);
+}
+function renderAnalysisList(){
+  const items = analysesForCurrentProfile().map(a => `
+    <div class="card p-3 mb-2" onclick="App.openAnalysis('${a.id}')">
+      <div class="flex justify-between items-center">
+        <div class="font-bold text-sm">${LIFT_LABELS[a.lift]||a.lift}</div>
+        <div class="text-xs" style="color:var(--text2)">${fmtDate(a.createdAt)}</div>
+      </div>
+      <div class="text-xs mt-1" style="color:var(--text2)">共 ${a.summary.reps} 下${a.summary.stall_reps?` · ${a.summary.stall_reps} 下有停滯`:''}${a.link?' · 🔗 已連結訓練紀錄':''}</div>
+    </div>
+  `).join('') || `<div class="text-sm text-center py-8" style="color:var(--text2)">還沒有任何動作分析</div>`;
+
+  return pageWrap('動作分析', `<button class="btn btn-primary" style="padding:8px 14px;" onclick="App.newAnalysis()">＋ 新分析</button>`, `
+    ${renderProfileSelector()}
+    ${items}
+  `);
+}
+App.newAnalysis = function(){
+  pendingVideoFile = null;
+  State.analysisView = { subview:'new', lift:'squat', openId:null, run:null };
+  App.render();
+};
+App.backToAnalysisList = function(){
+  App.teardownAnalysisPlayer();
+  pendingVideoFile = null;
+  State.analysisView = { subview:'list', lift:'squat', openId:null, run:null };
+  App.render();
+};
+App.setAnalysisLift = function(lift){
+  State.analysisView.lift = lift;
+  App.render();
+};
+App.analysisFileSelected = function(event){
+  const file = event.target.files[0];
+  pendingVideoFile = file || null;
+  const btn = document.getElementById('analysisStartBtn');
+  if (btn) btn.disabled = !pendingVideoFile;
+  const label = document.getElementById('analysisFileLabel');
+  if (label && file) label.textContent = file.name;
+};
+function renderAnalysisNewForm(){
+  const v = State.analysisView;
+  return pageWrap('新增分析', `<button class="btn-ghost text-sm" onclick="App.backToAnalysisList()">取消</button>`, `
+    <div class="card p-4 mb-4">
+      <div class="font-bold text-sm mb-3">選擇動作</div>
+      <div class="flex gap-2">
+        <button class="btn ${v.lift==='squat'?'btn-primary':'btn-secondary'} flex-1" onclick="App.setAnalysisLift('squat')">深蹲</button>
+        <button class="btn ${v.lift==='deadlift'?'btn-primary':'btn-secondary'} flex-1" onclick="App.setAnalysisLift('deadlift')">硬舉</button>
+      </div>
+    </div>
+    <div class="card p-4 mb-4">
+      <div class="font-bold text-sm mb-2">拍攝小提醒</div>
+      <ul class="text-xs" style="color:var(--text2); padding-left:16px; list-style:disc;">
+        <li>從正側面拍攝，手機固定不動，橫拿直拿都可以</li>
+        <li>全身要入鏡，包含腳尖</li>
+        <li>建議穿短褲，膝蓋位置比較容易辨識</li>
+      </ul>
+    </div>
+    <div class="card p-4 mb-4">
+      <div class="font-bold text-sm mb-3">選擇影片</div>
+      <input type="file" accept="video/*" id="analysisFileInput" class="hidden" onchange="App.analysisFileSelected(event)">
+      <button class="btn btn-secondary w-full" onclick="document.getElementById('analysisFileInput').click()">選擇影片檔案</button>
+      <div id="analysisFileLabel" class="text-xs mt-2 text-center" style="color:var(--text2)">${pendingVideoFile ? escapeHtml(pendingVideoFile.name) : '尚未選擇影片'}</div>
+    </div>
+    <button id="analysisStartBtn" class="btn btn-primary w-full" ${pendingVideoFile?'':'disabled style="opacity:.5;"'} onclick="App.startAnalysisRun()">開始分析</button>
+  `);
+}
+
+App.startAnalysisRun = async function(){
+  if (!pendingVideoFile) return;
+  const file = pendingVideoFile;
+  const lift = State.analysisView.lift;
+  const controller = new AbortController();
+  State.analysisView.run = { done:0, total:0, controller };
+  App.render();
+  try{ wakeLockHandle = await navigator.wakeLock?.request('screen'); }catch(e){ wakeLockHandle = null; }
+
+  try{
+    const { runPose } = await import('./lib/pose-runner.mjs');
+    const seq = await runPose(file, {
+      signal: controller.signal,
+      onProgress: (done, total) => {
+        State.analysisView.run = { done, total, controller };
+        const el = document.getElementById('analysisProgressText');
+        const bar = document.getElementById('analysisProgressBar');
+        if (el) el.textContent = `第 ${done} / ${total} 幀`;
+        if (bar) bar.style.width = `${Math.round((done/total)*100)}%`;
+      },
+    });
+    const result = LiftAnalysis.analyze(seq, lift);
+    const row = {
+      id: uid(), profileId: State.currentProfileId, createdAt: nowISO(),
+      lift, videoName: file.name, videoDuration: seq.duration, videoWidth: seq.width, videoHeight: seq.height,
+      sampleFps: seq.fps, side: result.side, detectionRate: result.detectionRate, warnings: result.warnings,
+      summary: result.summary, reps: result.reps,
+      angles: {
+        hip: typedToPlainRounded(result.res.angles.hip, 1),
+        knee: typedToPlainRounded(result.res.angles.knee, 1),
+        ankle: typedToPlainRounded(result.res.angles.ankle, 1),
+        back: typedToPlainRounded(result.res.angles.back, 1),
+      },
+      t: typedToPlainRounded(result.res.t, 3),
+      skeleton: buildSkeletonFromResult(result.res),
+      link: null,
+    };
+    await dbPut('videoAnalyses', row);
+    await App.reloadAll();
+    if (wakeLockHandle){ try{ await wakeLockHandle.release(); }catch(e){} wakeLockHandle = null; }
+    State.analysisView = { subview:'results', lift, openId: row.id, run:null };
+    App.render();
+    App.toast('分析完成！');
+  }catch(err){
+    if (wakeLockHandle){ try{ await wakeLockHandle.release(); }catch(e){} wakeLockHandle = null; }
+    State.analysisView.run = null;
+    if (err && err.name === 'AbortError'){
+      App.render();
+      App.toast('已取消分析');
+    } else {
+      App.render();
+      App.toast('分析失敗：' + (err && err.message ? err.message : '未知錯誤'));
+      console.error(err);
+    }
+  }
+};
+App.cancelAnalysisRun = async function(){
+  const run = State.analysisView.run;
+  if (!run) return;
+  const ok = await App.showConfirm('確定要取消這次分析嗎？目前的進度將會遺失。', '取消分析', '取消分析', '繼續等待');
+  if (!ok) return;
+  run.controller.abort();
+};
+
+App.openAnalysis = function(id){
+  App.teardownAnalysisPlayer();
+  pendingVideoFile = null;
+  State.analysisView = { subview:'results', lift:null, openId:id, run:null };
+  State.tab = 'analysis';
+  App.render();
+};
+App.openAnalysisFromHistory = function(id){
+  App.openAnalysis(id);
+};
+App.deleteAnalysis = async function(id){
+  const ok = await App.showConfirm('確定要刪除這筆動作分析嗎？此動作無法復原。', '刪除分析', '刪除', '取消');
+  if (!ok) return;
+  App.teardownAnalysisPlayer();
+  await dbDelete('videoAnalyses', id);
+  await App.reloadAll();
+  App.backToAnalysisList();
+};
+
+function renderAnalysisResults(id){
+  const a = State.videoAnalyses.find(x=>x.id===id);
+  if (!a){ App.backToAnalysisList(); return ''; }
+  const repCards = a.reps.map(r => `
+    <div class="card p-3 mb-2">
+      <div class="flex justify-between items-center mb-1">
+        <div class="font-bold text-sm">第 ${r.rep} 下</div>
+        <button class="text-xs" style="color:var(--primary)" onclick="App.analysisSeekTo(${r.bottom_t})">跳到這一下</button>
+      </div>
+      <div class="text-xs" style="color:var(--text2)">下蹲 ${r.eccentric_s.toFixed(2)}s · 起身 ${r.concentric_s.toFixed(2)}s
+        ${r.bottom_angles.knee!==null?` · 膝角 ${r.bottom_angles.knee}°`:''}${r.bottom_angles.hip!==null?` · 髖角 ${r.bottom_angles.hip}°`:''}
+        ${a.lift==='deadlift' && r.bottom_angles.back!==null?` · 背角 ${r.bottom_angles.back}°`:''}
+      </div>
+      ${r.stalls.length ? `<div class="text-xs mt-1" style="color:var(--danger)">⚠️ 停滯 ${r.stalls.length} 次，共 ${r.stalls.reduce((s,x)=>s+x.duration_s,0).toFixed(2)}s</div>` : ''}
+    </div>
+  `).join('');
+
+  const warnings = a.warnings.length ? `<div class="card p-3 mb-4" style="background:#78350f; color:#fde68a; border:none;">${a.warnings.map(w=>`<div class="text-xs">⚠️ ${escapeHtml(w)}</div>`).join('')}</div>` : '';
+
+  const linkedRecord = a.link ? State.records.find(r=>r.id===a.link.recordId) : null;
+  const linkHtml = linkedRecord
+    ? `<div class="text-xs mb-2" style="color:var(--text2)">🔗 已連結：${fmtDate(linkedRecord.startTime)} · ${escapeHtml(linkedRecord.exercises.find(e=>e.exerciseId===a.link.exerciseId)?.exerciseNameSnapshot||'')}</div>`
+    : '';
+
+  return pageWrap(LIFT_LABELS[a.lift]||'分析結果', `<button class="btn-ghost text-sm" onclick="App.backToAnalysisList()">返回</button>`, `
+    ${warnings}
+    <div class="text-xs mb-3" style="color:var(--text2)">${fmtDate(a.createdAt)} · 共 ${a.summary.reps} 下${a.summary.avg_rep_s?` · 平均每下 ${a.summary.avg_rep_s.toFixed(1)}s`:''} · 偵測率 ${Math.round(a.detectionRate*100)}%</div>
+
+    <div id="analysisVideoArea" class="mb-3"></div>
+
+    <div class="card p-3 mb-4">
+      <div class="flex gap-2 mb-2 flex-wrap">
+        <button class="btn btn-secondary" style="padding:6px 10px;" onclick="App.analysisPlayPause()">▶/⏸</button>
+        <button class="btn btn-secondary" style="padding:6px 10px;" onclick="App.analysisSetSpeed(0.25)">0.25×</button>
+        <button class="btn btn-secondary" style="padding:6px 10px;" onclick="App.analysisSetSpeed(0.5)">0.5×</button>
+        <button class="btn btn-secondary" style="padding:6px 10px;" onclick="App.analysisSetSpeed(1)">1×</button>
+        <button class="btn btn-secondary" style="padding:6px 10px;" onclick="App.analysisNextBottom()">跳到最低點</button>
+      </div>
+      <input type="range" id="analysisSeekSlider" min="0" max="100" step="0.01" value="0" style="width:100%;" oninput="App.analysisSeekFromSlider(this.value)">
+    </div>
+
+    <div class="card p-3 mb-4">
+      <div class="font-bold text-sm mb-2">角度曲線</div>
+      <canvas id="analysisChart" height="200"></canvas>
+    </div>
+
+    <div class="card p-3 mb-4">
+      <div class="font-bold text-sm mb-2">連結訓練記錄</div>
+      ${linkHtml}
+      <button class="btn btn-secondary w-full" onclick="App.openLinkPicker('${a.id}')">${a.link?'變更連結':'連結到訓練記錄'}</button>
+    </div>
+
+    <div class="font-bold text-sm mb-2" style="color:var(--text2)">每一下的紀錄</div>
+    ${repCards}
+
+    <button class="btn btn-danger w-full mt-2" onclick="App.deleteAnalysis('${a.id}')">刪除這筆分析</button>
+  `);
+}
+
+App.initAnalysisPlayer = function(){
+  App.teardownAnalysisPlayer();
+  const a = State.videoAnalyses.find(x=>x.id===State.analysisView.openId);
+  if (!a) return;
+  const area = document.getElementById('analysisVideoArea');
+  if (!area) return;
+
+  analysisPlayer = { analysis: a, video:null, canvas:null, ctx:null, chart:null, rvfcHandle:null, objectUrl:null };
+
+  if (pendingVideoFile){
+    App.analysisMountVideo(pendingVideoFile);
+  } else {
+    area.innerHTML = `
+      <div class="card p-4 text-center">
+        <div class="text-sm mb-3" style="color:var(--text2)">沒有可播放的影片，選擇同一支影片即可看到骨架疊加畫面</div>
+        <input type="file" accept="video/*" id="analysisReplayInput" class="hidden" onchange="App.analysisReplayFileSelected(event)">
+        <button class="btn btn-secondary w-full" onclick="document.getElementById('analysisReplayInput').click()">選擇影片以播放疊加畫面</button>
+      </div>
+    `;
+  }
+  App.initAnalysisChart();
+};
+App.analysisReplayFileSelected = function(event){
+  const file = event.target.files[0];
+  if (!file) return;
+  const a = analysisPlayer.analysis;
+  const tmpVideo = document.createElement('video');
+  tmpVideo.preload = 'metadata';
+  tmpVideo.onloadedmetadata = () => {
+    const durDiff = Math.abs(tmpVideo.duration - a.videoDuration);
+    const dimMismatch = tmpVideo.videoWidth !== a.videoWidth || tmpVideo.videoHeight !== a.videoHeight;
+    if (durDiff > 1 || dimMismatch) App.toast('這支影片的長度或尺寸和原本分析的不太一樣，疊加畫面可能對不準');
+    App.analysisMountVideo(file);
+  };
+  tmpVideo.src = URL.createObjectURL(file);
+};
+App.analysisMountVideo = function(file){
+  const area = document.getElementById('analysisVideoArea');
+  if (!area || !analysisPlayer) return;
+  const url = URL.createObjectURL(file);
+  analysisPlayer.objectUrl = url;
+  area.innerHTML = `
+    <div class="video-wrap">
+      <video id="analysisVideoEl" playsinline muted></video>
+      <canvas id="analysisOverlayCanvas"></canvas>
+    </div>
+  `;
+  const video = document.getElementById('analysisVideoEl');
+  const canvas = document.getElementById('analysisOverlayCanvas');
+  video.src = url;
+  analysisPlayer.video = video;
+  analysisPlayer.canvas = canvas;
+  analysisPlayer.ctx = canvas.getContext('2d');
+
+  const a = analysisPlayer.analysis;
+  const slider = document.getElementById('analysisSeekSlider');
+  if (slider) slider.max = a.videoDuration;
+
+  video.addEventListener('loadedmetadata', () => {
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = video.clientWidth * dpr;
+    canvas.height = video.clientHeight * dpr;
+  });
+
+  const drawFrame = () => {
+    if (!analysisPlayer || analysisPlayer.video !== video) return;
+    App.analysisDrawOverlay();
+    App.analysisUpdateChartCursor();
+    const slider = document.getElementById('analysisSeekSlider');
+    if (slider) slider.value = video.currentTime;
+    if (video.requestVideoFrameCallback) analysisPlayer.rvfcHandle = video.requestVideoFrameCallback(drawFrame);
+    else analysisPlayer.rvfcHandle = requestAnimationFrame(drawFrame);
+  };
+  if (video.requestVideoFrameCallback) analysisPlayer.rvfcHandle = video.requestVideoFrameCallback(drawFrame);
+  else analysisPlayer.rvfcHandle = requestAnimationFrame(drawFrame);
+};
+App.analysisDrawOverlay = function(){
+  if (!analysisPlayer || !analysisPlayer.video || !analysisPlayer.ctx) return;
+  const { video, canvas, ctx, analysis } = analysisPlayer;
+  if (!canvas.width || !canvas.height) return;
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  const scaleX = canvas.width / analysis.videoWidth;
+  const scaleY = canvas.height / analysis.videoHeight;
+  const frame = Math.min(analysis.t.length-1, Math.max(0, Math.floor(video.currentTime * analysis.sampleFps)));
+  const chain = ['shoulder','hip','knee','ankle','foot'];
+  const pts = chain.map(j => {
+    const sk = analysis.skeleton[j];
+    const x = sk.x[frame], y = sk.y[frame];
+    return (x===null||y===null) ? null : [x*scaleX, y*scaleY];
+  });
+  ctx.strokeStyle = '#22c55e'; ctx.lineWidth = Math.max(2, 3*(window.devicePixelRatio||1)); ctx.fillStyle = '#22c55e';
+  ctx.beginPath();
+  let started = false;
+  pts.forEach(p => { if (!p) { started=false; return; } if (!started){ ctx.moveTo(p[0],p[1]); started=true; } else ctx.lineTo(p[0],p[1]); });
+  ctx.stroke();
+  pts.forEach(p => { if (!p) return; ctx.beginPath(); ctx.arc(p[0],p[1],4*(window.devicePixelRatio||1),0,Math.PI*2); ctx.fill(); });
+
+  const fontSize = 14 * (window.devicePixelRatio||1);
+  ctx.font = `bold ${fontSize}px sans-serif`;
+  ctx.fillStyle = '#fde047';
+  const hip = analysis.angles.hip[frame], knee = analysis.angles.knee[frame], ankle = analysis.angles.ankle[frame], back = analysis.angles.back[frame];
+  if (pts[1]) ctx.fillText(hip!==null?`H ${hip}°`:'H -', pts[1][0]+8, pts[1][1]);
+  if (pts[2]) ctx.fillText(knee!==null?`K ${knee}°`:'K -', pts[2][0]+8, pts[2][1]);
+  if (pts[3]) ctx.fillText(ankle!==null?`A ${ankle}°`:'A -', pts[3][0]+8, pts[3][1]);
+  if (analysis.lift==='deadlift' && pts[0]) ctx.fillText(back!==null?`背 ${back}°`:'背 -', pts[0][0]+8, pts[0][1]);
+
+  const repIdx = analysis.reps.findIndex(r => video.currentTime >= r.start_t && video.currentTime <= r.end_t);
+  if (repIdx >= 0){
+    ctx.fillStyle = 'rgba(99,102,241,.85)';
+    ctx.fillRect(8,8, 70*(window.devicePixelRatio||1), 24*(window.devicePixelRatio||1));
+    ctx.fillStyle = '#fff';
+    ctx.fillText(`Rep ${analysis.reps[repIdx].rep}`, 14, 26*(window.devicePixelRatio||1));
+  }
+};
+App.initAnalysisChart = function(){
+  const canvas = document.getElementById('analysisChart');
+  if (!canvas || !analysisPlayer) return;
+  const a = analysisPlayer.analysis;
+  const stallBands = [];
+  a.reps.forEach(r => r.stalls.forEach(s => stallBands.push(s)));
+  const textColor = getComputedStyle(document.documentElement).getPropertyValue('--text').trim() || '#111';
+  const gridColor = getComputedStyle(document.documentElement).getPropertyValue('--border').trim() || '#eee';
+  const datasets = ['hip','knee','ankle','back'].map(k => ({
+    label: k==='hip'?'髖':k==='knee'?'膝':k==='ankle'?'踝':'背',
+    data: a.t.map((t,i)=>({x:t, y:a.angles[k][i]})),
+    borderColor: ANGLE_CHART_COLORS[k], backgroundColor: ANGLE_CHART_COLORS[k],
+    pointRadius: 0, borderWidth: 2, tension: .2, spanGaps: true,
+    hidden: k==='back' && a.lift!=='deadlift',
+  }));
+  analysisPlayer.chart = new Chart(canvas, {
+    type: 'line',
+    data: { datasets },
+    options: {
+      parsing: false, animation: false,
+      plugins: { legend:{ labels:{ color:textColor } } },
+      scales: {
+        x: { type:'linear', ticks:{ color:textColor, callback:(v)=>v.toFixed(1)+'s' }, grid:{ color:gridColor } },
+        y: { ticks:{ color:textColor }, grid:{ color:gridColor } },
+      },
+      onClick: (evt, elements, chart) => {
+        const xVal = chart.scales.x.getValueForPixel(evt.x);
+        if (typeof xVal === 'number') App.analysisSeekTo(xVal);
+      },
+    },
+  });
+};
+App.analysisUpdateChartCursor = function(){
+  // 用畫面上的一條垂直線標示目前播放位置；為了效能，直接操作既有 chart 不整個重繪資料集
+  if (!analysisPlayer || !analysisPlayer.chart || !analysisPlayer.video) return;
+};
+App.analysisPlayPause = function(){
+  const v = analysisPlayer?.video;
+  if (!v) return;
+  if (v.paused) v.play(); else v.pause();
+};
+App.analysisSetSpeed = function(speed){
+  const v = analysisPlayer?.video;
+  if (!v) return;
+  v.playbackRate = speed;
+};
+App.analysisSeekTo = function(t){
+  const v = analysisPlayer?.video;
+  if (!v) { App.toast('請先選擇影片才能播放疊加畫面'); return; }
+  v.currentTime = t;
+};
+App.analysisSeekFromSlider = function(val){
+  const v = analysisPlayer?.video;
+  if (!v) return;
+  v.currentTime = parseFloat(val);
+};
+App.analysisNextBottom = function(){
+  const v = analysisPlayer?.video;
+  const a = analysisPlayer?.analysis;
+  if (!v || !a || !a.reps.length) return;
+  const next = a.reps.find(r => r.bottom_t > v.currentTime + 0.05);
+  v.currentTime = next ? next.bottom_t : a.reps[0].bottom_t;
+};
+App.teardownAnalysisPlayer = function(){
+  if (!analysisPlayer) return;
+  if (analysisPlayer.video){
+    if (analysisPlayer.rvfcHandle){
+      if (analysisPlayer.video.cancelVideoFrameCallback) analysisPlayer.video.cancelVideoFrameCallback(analysisPlayer.rvfcHandle);
+      else cancelAnimationFrame(analysisPlayer.rvfcHandle);
+    }
+    analysisPlayer.video.pause();
+    analysisPlayer.video.removeAttribute('src');
+    analysisPlayer.video.load();
+  }
+  if (analysisPlayer.objectUrl) URL.revokeObjectURL(analysisPlayer.objectUrl);
+  if (analysisPlayer.chart) analysisPlayer.chart.destroy();
+  analysisPlayer = null;
+};
+
+/* ---- 連結到訓練記錄 ---- */
+App.openLinkPicker = function(analysisId){
+  const records = recordsForCurrentProfile().slice(0, 30);
+  const items = records.map(r => `
+    <div class="card p-3 mb-2" onclick="App.linkPickRecord('${analysisId}','${r.id}')">
+      <div class="font-bold text-sm">${escapeHtml(r.templateNameSnapshot||'空白訓練')}</div>
+      <div class="text-xs" style="color:var(--text2)">${fmtDate(r.startTime)} · ${r.exercises.length} 個動作</div>
+    </div>
+  `).join('') || `<div class="text-sm text-center py-6" style="color:var(--text2)">還沒有訓練紀錄</div>`;
+  App.showModalHtml(`
+    <div class="flex justify-between items-center mb-3 modal-header">
+      <div class="font-bold text-base">選擇訓練紀錄</div>
+      <button class="btn btn-secondary" style="padding:6px 14px;" onclick="App.closeModal()">關閉</button>
+    </div>
+    ${items}
+  `);
+};
+App.linkPickRecord = function(analysisId, recordId){
+  const r = State.records.find(x=>x.id===recordId);
+  const items = r.exercises.map((se,idx) => `
+    <div class="card p-3 mb-2" onclick="App.linkPickExercise('${analysisId}','${recordId}',${idx})">
+      <div class="font-bold text-sm">${escapeHtml(se.exerciseNameSnapshot)}</div>
+      <div class="text-xs" style="color:var(--text2)">${se.sets.length} 組</div>
+    </div>
+  `).join('');
+  App.showModalHtml(`
+    <div class="flex justify-between items-center mb-3 modal-header">
+      <div class="font-bold text-base">選擇動作</div>
+      <button class="btn btn-secondary" style="padding:6px 14px;" onclick="App.closeModal()">關閉</button>
+    </div>
+    ${items}
+  `);
+};
+App.linkPickExercise = async function(analysisId, recordId, exerciseIdx){
+  const r = State.records.find(x=>x.id===recordId);
+  const se = r.exercises[exerciseIdx];
+  const a = State.videoAnalyses.find(x=>x.id===analysisId);
+  a.link = { recordId, exerciseId: se.exerciseId, setNumber: null };
+  await dbPut('videoAnalyses', a);
+  await App.reloadAll();
+  App.closeModal();
+  App.render();
+  App.toast('已連結訓練紀錄');
 };
 
 /* ============================== STATS TAB (統計) ============================== */
@@ -2553,13 +3076,13 @@ App.deleteTag = async function(id){
 };
 
 App.exportData = async function(){
-  const [exercises, templates, records, bodyMetrics, tags, students, aiSuggestions] = await Promise.all([
-    dbGetAll('exercises'), dbGetAll('templates'), dbGetAll('records'), dbGetAll('bodyMetrics'), dbGetAll('tags'), dbGetAll('students'), dbGetAll('aiSuggestions')
+  const [exercises, templates, records, bodyMetrics, tags, students, aiSuggestions, videoAnalyses] = await Promise.all([
+    dbGetAll('exercises'), dbGetAll('templates'), dbGetAll('records'), dbGetAll('bodyMetrics'), dbGetAll('tags'), dbGetAll('students'), dbGetAll('aiSuggestions'), dbGetAll('videoAnalyses')
   ]);
   const payload = {
     exportedAt: nowISO(), version: 1,
     settings: State.settings,
-    exercises, templates, records, bodyMetrics, tags, students, aiSuggestions
+    exercises, templates, records, bodyMetrics, tags, students, aiSuggestions, videoAnalyses
   };
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type:'application/json' });
   const url = URL.createObjectURL(blob);
@@ -2590,6 +3113,7 @@ App.importData = function(event){
       if (Array.isArray(data.tags)) await dbBulkPut('tags', data.tags);
       if (Array.isArray(data.students)) await dbBulkPut('students', data.students);
       if (Array.isArray(data.aiSuggestions)) await dbBulkPut('aiSuggestions', data.aiSuggestions);
+      if (Array.isArray(data.videoAnalyses)) await dbBulkPut('videoAnalyses', data.videoAnalyses);
       if (data.settings){ State.settings = Object.assign(loadSettings(), data.settings); saveSettings(State.settings); applyTheme(State.settings.theme); }
       await seedIfEmpty();
       await App.reloadAll();
@@ -2619,6 +3143,12 @@ App.clearAllData = async function(){
 
 /* ============================== Start ============================== */
 document.addEventListener('DOMContentLoaded', () => App.init());
+
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')){
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('sw.js').catch(e => console.error('Service worker 註冊失敗', e));
+  });
+}
 })();
 </script>
 </body>

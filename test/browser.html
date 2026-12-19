@@ -1,0 +1,9 @@
+<!doctype html><meta charset="utf-8"><body><script src="../lib/lift-analysis.js"></script><script type="module">
+const { runPose } = await import('../lib/pose-runner.mjs');
+try {
+  const q = new URLSearchParams(location.search);
+  const blob = await (await fetch(q.get('v'))).blob();
+  const seq = await runPose(blob, { delegate: q.get('d') || 'GPU' });
+  window.RESULT = { seq, analysis: (({res, ...a}) => a)(LiftAnalysis.analyze(seq, 'squat')) };
+} catch (e) { window.RESULT = { err: String(e && e.stack || e) }; }
+</script>
