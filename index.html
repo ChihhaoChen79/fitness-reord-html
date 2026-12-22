@@ -124,6 +124,9 @@
 'use strict';
 
 /* ============================== 常數 ============================== */
+/* 每次發布（commit/push 到 main）都要把這個時間戳更新成當下時間，顯示在「設定」頁最下面，
+   方便確認手機上的 App（尤其是被 sw.js 快取過之後）有沒有真的拿到最新版本。 */
+const APP_BUILD_TIME = '2026-12-22 20:58';
 const CATEGORIES = ['胸','背','腿','肩','手臂','核心','有氧'];
 const EQUIPMENT = ['槓鈴','啞鈴','史密斯機','壺鈴','機械','自身體重','滑輪機','跑步機','飛輪車','划船機','登階機','無'];
 const DEFAULT_TAGS = ['測PR','力量組','跳躍力訓練日','恢復日','高強度'];
@@ -2998,6 +3001,7 @@ function renderSettingsTab(){
     </div>
 
     <div class="text-center text-xs mt-6" style="color:var(--text2)">健身訓練追蹤 App · v1.0 · 純本地儲存</div>
+    <div class="text-center text-2xs mt-1" style="color:var(--text2)">發布於 ${APP_BUILD_TIME}</div>
   `);
 }
 App.setUnit = function(u){ State.settings.unit = u; saveSettings(State.settings); App.render(); };
