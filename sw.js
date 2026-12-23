@@ -8,7 +8,7 @@
  * 改版時只要有動到上面任何一個快取的檔案內容，就要把 CACHE_VERSION 往上加一版，
  * 不然使用者會一直拿到舊版的 index.html（這點也寫在 CLAUDE.md，避免之後忘記）。
  */
-const CACHE_VERSION = 'v2';
+const CACHE_VERSION = 'v3';
 const SHELL_CACHE = `fitness-shell-${CACHE_VERSION}`;
 const MEDIAPIPE_CACHE = `fitness-mediapipe-${CACHE_VERSION}`;
 

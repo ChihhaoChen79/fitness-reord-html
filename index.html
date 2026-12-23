@@ -126,7 +126,7 @@
 /* ============================== 常數 ============================== */
 /* 每次發布（commit/push 到 main）都要把這個時間戳更新成當下時間，顯示在「設定」頁最下面，
    方便確認手機上的 App（尤其是被 sw.js 快取過之後）有沒有真的拿到最新版本。 */
-const APP_BUILD_TIME = '2026-12-22 20:58';
+const APP_BUILD_TIME = '2026-12-24 00:06';
 const CATEGORIES = ['胸','背','腿','肩','手臂','核心','有氧'];
 const EQUIPMENT = ['槓鈴','啞鈴','史密斯機','壺鈴','機械','自身體重','滑輪機','跑步機','飛輪車','划船機','登階機','無'];
 const DEFAULT_TAGS = ['測PR','力量組','跳躍力訓練日','恢復日','高強度'];
@@ -2197,6 +2197,22 @@ function buildSkeletonFromResult(res){
   });
   return skeleton;
 }
+// 只讀取 MediaPipe 已經算好的 visibility 分數做額外提示，不碰 lib/lift-analysis.js 內已通過比對測試的核心演算法。
+function computeOcclusionWarning(seq, side){
+  const idx = LiftAnalysis.SIDE_IDX[side];
+  if (!idx) return null;
+  const jointsToCheck = [['hip','髖部'], ['knee','膝蓋']];
+  const lowVisJoints = [];
+  jointsToCheck.forEach(([joint, label]) => {
+    const j = idx[joint];
+    let sum = 0, count = 0;
+    seq.frames.forEach(f => { if (f && f.visibility){ sum += f.visibility[j] || 0; count++; } });
+    const avg = count ? sum / count : 0;
+    if (avg < 0.5) lowVisJoints.push(label);
+  });
+  if (!lowVisJoints.length) return null;
+  return `${lowVisJoints.join('、')}的偵測信心偏低，可能被器材（例如槓鈴、深蹲架）或拍攝角度擋住，相關角度可能顯示不出來。建議改從另一側拍攝，或調整機器位置讓膝蓋/髖部清楚入鏡。`;
+}
 
 function renderAnalysisTab(){
   const v = State.analysisView;
@@ -2334,10 +2350,13 @@ App.startAnalysisRun = async function(){
     });
     clearInterval(tickHandle);
     const result = LiftAnalysis.analyze(seq, lift);
+    const occlusionWarning = computeOcclusionWarning(seq, result.side);
+    const warnings = occlusionWarning ? [...result.warnings, occlusionWarning] : result.warnings;
     const row = {
       id: uid(), profileId: State.currentProfileId, createdAt: nowISO(),
       lift, videoName: file.name, videoDuration: seq.duration, videoWidth: seq.width, videoHeight: seq.height,
-      sampleFps: seq.fps, side: result.side, detectionRate: result.detectionRate, warnings: result.warnings,
+      sampleFps: seq.fps, delegate: seq.delegate, procFps: seq.proc_fps,
+      side: result.side, detectionRate: result.detectionRate, warnings,
       summary: result.summary, reps: result.reps,
       angles: {
         hip: typedToPlainRounded(result.res.angles.hip, 1),
@@ -2422,7 +2441,7 @@ function renderAnalysisResults(id){
 
   return pageWrap(LIFT_LABELS[a.lift]||'分析結果', `<button class="btn-ghost text-sm" onclick="App.backToAnalysisList()">返回</button>`, `
     ${warnings}
-    <div class="text-xs mb-3" style="color:var(--text2)">${fmtDate(a.createdAt)} · 共 ${a.summary.reps} 下${a.summary.avg_rep_s?` · 平均每下 ${a.summary.avg_rep_s.toFixed(1)}s`:''} · 偵測率 ${Math.round(a.detectionRate*100)}%</div>
+    <div class="text-xs mb-3" style="color:var(--text2)">${fmtDate(a.createdAt)} · 共 ${a.summary.reps} 下${a.summary.avg_rep_s?` · 平均每下 ${a.summary.avg_rep_s.toFixed(1)}s`:''} · 偵測率 ${Math.round(a.detectionRate*100)}%${a.delegate?` · ${a.delegate} 加速${a.procFps?`（約 ${a.procFps} 幀/秒）`:''}`:''}</div>
 
     <div id="analysisVideoArea" class="mb-3"></div>
 
