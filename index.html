@@ -126,7 +126,7 @@
 /* ============================== 常數 ============================== */
 /* 每次發布（commit/push 到 main）都要把這個時間戳更新成當下時間，顯示在「設定」頁最下面，
    方便確認手機上的 App（尤其是被 sw.js 快取過之後）有沒有真的拿到最新版本。 */
-const APP_BUILD_TIME = '2026-12-24 00:06';
+const APP_BUILD_TIME = '2026-12-24 00:14';
 const CATEGORIES = ['胸','背','腿','肩','手臂','核心','有氧'];
 const EQUIPMENT = ['槓鈴','啞鈴','史密斯機','壺鈴','機械','自身體重','滑輪機','跑步機','飛輪車','划船機','登階機','無'];
 const DEFAULT_TAGS = ['測PR','力量組','跳躍力訓練日','恢復日','高強度'];
@@ -2415,9 +2415,78 @@ App.deleteAnalysis = async function(id){
   App.backToAnalysisList();
 };
 
+function buildRepsTableText(a){
+  const hasBack = a.lift === 'deadlift';
+  const headers = ['下','髖角(°)','膝角(°)','踝角(°)', ...(hasBack?['背角(°)']:[]), '下蹲(s)','起身(s)','停滯(s)'];
+  const lines = [headers.join(' | '), headers.map(()=>'---').join(' | ')];
+  a.reps.forEach(r => {
+    const stallS = r.stalls.length ? r.stalls.reduce((s,x)=>s+x.duration_s,0).toFixed(2) : '0';
+    const row = [
+      r.rep,
+      r.bottom_angles.hip ?? '-', r.bottom_angles.knee ?? '-', r.bottom_angles.ankle ?? '-',
+      ...(hasBack ? [r.bottom_angles.back ?? '-'] : []),
+      r.eccentric_s.toFixed(2), r.concentric_s.toFixed(2), stallS,
+    ];
+    lines.push(row.join(' | '));
+  });
+  return lines.join('\n');
+}
+App.copyAnalysisTable = async function(id){
+  const a = State.videoAnalyses.find(x=>x.id===id);
+  if (!a) return;
+  const text = `${LIFT_LABELS[a.lift]||''}分析結果（共 ${a.summary.reps} 下）\n\n${buildRepsTableText(a)}`;
+  try{
+    await navigator.clipboard.writeText(text);
+    App.toast('已複製表格，可貼給教練或 AI 分析');
+  }catch(err){
+    App.showModalHtml(`
+      <div class="font-bold text-base mb-3">複製表格</div>
+      <textarea class="input mb-2" style="height:200px;" readonly onclick="this.select()">${escapeHtml(text)}</textarea>
+      <div class="text-xs" style="color:var(--text2)">請手動選取並複製上面的文字</div>
+    `);
+  }
+};
 function renderAnalysisResults(id){
   const a = State.videoAnalyses.find(x=>x.id===id);
   if (!a){ App.backToAnalysisList(); return ''; }
+  const hasBack = a.lift === 'deadlift';
+  const repsTableRows = a.reps.map(r => {
+    const stallS = r.stalls.length ? r.stalls.reduce((s,x)=>s+x.duration_s,0).toFixed(2) : '-';
+    return `
+    <tr style="border-bottom:1px solid var(--border);">
+      <td class="text-center p-1">${r.rep}</td>
+      <td class="text-center p-1">${r.bottom_angles.hip ?? '-'}</td>
+      <td class="text-center p-1">${r.bottom_angles.knee ?? '-'}</td>
+      <td class="text-center p-1">${r.bottom_angles.ankle ?? '-'}</td>
+      ${hasBack ? `<td class="text-center p-1">${r.bottom_angles.back ?? '-'}</td>` : ''}
+      <td class="text-center p-1">${r.eccentric_s.toFixed(2)}</td>
+      <td class="text-center p-1">${r.concentric_s.toFixed(2)}</td>
+      <td class="text-center p-1">${stallS}</td>
+    </tr>`;
+  }).join('');
+  const repsTable = `
+    <div class="card p-3 mb-4">
+      <div class="flex justify-between items-center mb-2">
+        <div class="font-bold text-sm">每一下角度數據表</div>
+        <button class="btn-ghost text-xs" style="color:var(--primary)" onclick="App.copyAnalysisTable('${a.id}')">📋 複製</button>
+      </div>
+      <div style="overflow-x:auto;">
+        <table class="text-xs" style="width:100%; border-collapse:collapse; white-space:nowrap;">
+          <thead><tr style="border-bottom:1px solid var(--border);">
+            <th class="text-center p-1">下</th>
+            <th class="text-center p-1">髖角°</th>
+            <th class="text-center p-1">膝角°</th>
+            <th class="text-center p-1">踝角°</th>
+            ${hasBack ? '<th class="text-center p-1">背角°</th>' : ''}
+            <th class="text-center p-1">下蹲s</th>
+            <th class="text-center p-1">起身s</th>
+            <th class="text-center p-1">停滯s</th>
+          </tr></thead>
+          <tbody>${repsTableRows}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
   const repCards = a.reps.map(r => `
     <div class="card p-3 mb-2">
       <div class="flex justify-between items-center mb-1">
@@ -2466,6 +2535,8 @@ function renderAnalysisResults(id){
       ${linkHtml}
       <button class="btn btn-secondary w-full" onclick="App.openLinkPicker('${a.id}')">${a.link?'變更連結':'連結到訓練記錄'}</button>
     </div>
+
+    ${repsTable}
 
     <div class="font-bold text-sm mb-2" style="color:var(--text2)">每一下的紀錄</div>
     ${repCards}
