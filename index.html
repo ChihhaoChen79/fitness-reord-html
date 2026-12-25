@@ -126,7 +126,7 @@
 /* ============================== 常數 ============================== */
 /* 每次發布（commit/push 到 main）都要把這個時間戳更新成當下時間，顯示在「設定」頁最下面，
    方便確認手機上的 App（尤其是被 sw.js 快取過之後）有沒有真的拿到最新版本。 */
-const APP_BUILD_TIME = '2026-12-24 00:14';
+const APP_BUILD_TIME = '2026-12-25 12:32';
 const CATEGORIES = ['胸','背','腿','肩','手臂','核心','有氧'];
 const EQUIPMENT = ['槓鈴','啞鈴','史密斯機','壺鈴','機械','自身體重','滑輪機','跑步機','飛輪車','划船機','登階機','無'];
 const DEFAULT_TAGS = ['測PR','力量組','跳躍力訓練日','恢復日','高強度'];
@@ -2176,6 +2176,52 @@ const ANGLE_CHART_COLORS = { hip:'#6366f1', knee:'#f97316', ankle:'#22c55e', bac
 let analysisPlayer = null; // 模組層級，不放進 State：存放 live 的 video/canvas/chart 控制代碼
 let pendingVideoFile = null; // 使用者剛選好、還沒分析的影片檔
 let wakeLockHandle = null;
+let analysisDebugLog = []; // 這次分析從頭到尾的時間戳記紀錄，方便使用者卡住時複製出來協助除錯
+
+function logAnalysisDebug(msg, startedAt){
+  const elapsed = startedAt ? ((Date.now()-startedAt)/1000).toFixed(1) : '?';
+  analysisDebugLog.push(`[+${elapsed}s] ${msg}`);
+  console.log('[分析除錯]', msg);
+}
+// 暫時包住 window.fetch，只側錄 vendor/mediapipe 底下檔案的下載位元組數，
+// 好讓「第一次使用要下載模型」這個不透明的階段也能顯示真實的下載進度，而不是一個模糊的轉圈圈。
+function instrumentMediapipeFetch(onBytes){
+  const orig = window.fetch;
+  const totals = new Map();
+  window.fetch = async function(...args){
+    const res = await orig.apply(this, args);
+    const url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+    if (!url.includes('vendor/mediapipe') || !res.body || !res.body.getReader) return res;
+    const fileName = url.split('/').pop();
+    const total = Number(res.headers.get('content-length')) || 0;
+    totals.set(fileName, 0);
+    const reader = res.body.getReader();
+    const stream = new ReadableStream({
+      async pull(controller){
+        const { done, value } = await reader.read();
+        if (done){ controller.close(); return; }
+        totals.set(fileName, (totals.get(fileName)||0) + value.byteLength);
+        onBytes(fileName, totals.get(fileName)/1048576, total/1048576);
+        controller.enqueue(value);
+      }
+    });
+    return new Response(stream, { headers: res.headers, status: res.status, statusText: res.statusText });
+  };
+  return () => { window.fetch = orig; };
+}
+App.copyAnalysisDebugLog = async function(){
+  const text = analysisDebugLog.join('\n') || '（目前沒有紀錄）';
+  try{
+    await navigator.clipboard.writeText(text);
+    App.toast('已複製除錯紀錄');
+  }catch(err){
+    App.showModalHtml(`
+      <div class="font-bold text-base mb-3">除錯紀錄</div>
+      <textarea class="input mb-2" style="height:240px;" readonly onclick="this.select()">${escapeHtml(text)}</textarea>
+      <div class="text-xs" style="color:var(--text2)">請手動選取並複製上面的文字</div>
+    `);
+  }
+};
 
 function typedToPlainRounded(arr, decimals){
   const m = Math.pow(10, decimals);
@@ -2226,11 +2272,12 @@ function renderAnalysisProgress(){
     <div class="card p-4 mb-4 text-center">
       <div class="spinner" style="width:28px; height:28px; border:3px solid var(--border); border-top-color:var(--primary); border-radius:50%; margin:0 auto 12px;"></div>
       <div class="text-sm mb-3" style="color:var(--text2)">正在分析影片，請勿切換 App 或鎖定螢幕</div>
-      <div id="analysisProgressText" class="text-sm font-bold mb-3">準備中…</div>
+      <div id="analysisProgressText" class="text-sm font-bold mb-3" style="white-space:pre-line;">準備中…</div>
       <div style="background:var(--input-bg); border-radius:999px; height:10px; overflow:hidden;">
         <div id="analysisProgressBar" style="background:var(--primary); height:100%; width:0%; transition:width .2s;"></div>
       </div>
     </div>
+    <button class="btn btn-secondary w-full mb-2" onclick="App.copyAnalysisDebugLog()">📋 複製除錯紀錄</button>
     <button class="btn btn-danger w-full" onclick="App.cancelAnalysisRun()">取消分析</button>
   `);
 }
@@ -2321,25 +2368,53 @@ App.startAnalysisRun = async function(){
   const lift = State.analysisView.lift;
   const controller = new AbortController();
   const startedAt = Date.now();
+  analysisDebugLog = [];
+  logAnalysisDebug(`開始分析：${file.name}（${(file.size/1048576).toFixed(1)}MB，${lift}）`, startedAt);
   State.analysisView.run = { done:0, total:0, controller };
   App.render();
 
   let firstProgressReceived = false;
+  let lastProgressAt = Date.now();
+  let currentPhaseText = '準備中';
   const tickHandle = setInterval(() => {
-    if (firstProgressReceived) return;
     const el = document.getElementById('analysisProgressText');
-    if (el) el.textContent = `正在準備分析模型與影片…已等待 ${Math.round((Date.now()-startedAt)/1000)} 秒（第一次使用需要下載並初始化偵測模型，可能要一分鐘以上，請耐心等候）`;
+    if (!el) return;
+    const elapsed = Math.round((Date.now()-startedAt)/1000);
+    const stallS = Math.round((Date.now()-lastProgressAt)/1000);
+    const base = firstProgressReceived
+      ? `第 ${State.analysisView.run?.done||0} / ${State.analysisView.run?.total||0} 幀 · 已用 ${elapsed} 秒`
+      : `${currentPhaseText}…已等待 ${elapsed} 秒`;
+    el.textContent = stallS >= 20 ? `${base}\n⚠️ 已 ${stallS} 秒沒有新進度，可能卡住了，可以先取消重試` : base;
   }, 1000);
+
+  const restoreFetch = instrumentMediapipeFetch((fileName, loadedMB, totalMB) => {
+    lastProgressAt = Date.now();
+    currentPhaseText = totalMB ? `下載 ${fileName}（${loadedMB.toFixed(1)}/${totalMB.toFixed(1)}MB）` : `下載 ${fileName}（${loadedMB.toFixed(1)}MB）`;
+  });
 
   try{ wakeLockHandle = await navigator.wakeLock?.request('screen'); }catch(e){ wakeLockHandle = null; }
 
   try{
     const { runPose } = await import('./lib/pose-runner.mjs');
+    logAnalysisDebug('pose-runner 模組載入完成', startedAt);
     const seq = await runPose(file, {
       sampleFps: 15, maxWidth: 480,
       signal: controller.signal,
+      onPhase: (phase, detail) => {
+        lastProgressAt = Date.now();
+        const labels = {
+          wasm: '下載 WASM 執行環境',
+          create: `初始化偵測模型（${detail}）`,
+          fallback: `${detail} 初始化逾時或失敗，改用 CPU 重試`,
+          video: '準備影片',
+        };
+        currentPhaseText = labels[phase] || phase;
+        logAnalysisDebug(`階段：${currentPhaseText}`, startedAt);
+      },
       onProgress: (done, total) => {
+        if (!firstProgressReceived) logAnalysisDebug('第一幀偵測完成，開始逐幀分析', startedAt);
         firstProgressReceived = true;
+        lastProgressAt = Date.now();
         State.analysisView.run = { done, total, controller };
         const elapsed = Math.round((Date.now()-startedAt)/1000);
         const el = document.getElementById('analysisProgressText');
@@ -2348,7 +2423,9 @@ App.startAnalysisRun = async function(){
         if (bar) bar.style.width = `${Math.round((done/total)*100)}%`;
       },
     });
+    restoreFetch();
     clearInterval(tickHandle);
+    logAnalysisDebug('逐幀分析完成，開始計算角度/次數', startedAt);
     const result = LiftAnalysis.analyze(seq, lift);
     const occlusionWarning = computeOcclusionWarning(seq, result.side);
     const warnings = occlusionWarning ? [...result.warnings, occlusionWarning] : result.warnings;
@@ -2375,7 +2452,9 @@ App.startAnalysisRun = async function(){
     App.render();
     App.toast('分析完成！');
   }catch(err){
+    restoreFetch();
     clearInterval(tickHandle);
+    logAnalysisDebug(`結束：${err && err.name === 'AbortError' ? '使用者取消' : ('錯誤 - ' + (err && err.message))}`, startedAt);
     if (wakeLockHandle){ try{ await wakeLockHandle.release(); }catch(e){} wakeLockHandle = null; }
     State.analysisView.run = null;
     if (err && err.name === 'AbortError'){
