@@ -1,16 +1,23 @@
 /* sw.js — 健身訓練追蹤 App 的離線快取。
  *
- * 兩個獨立的快取：
- *  - App 本體（index.html、Chart.js、動作分析核心程式）：install 時就快取好，版本號寫在 CACHE_VERSION。
+ * 兩個獨立的快取，版本號也分開（這點很重要，之前踩過雷見下方）：
+ *  - App 本體（index.html、Chart.js、動作分析核心程式）：install 時就快取好，版本號寫在 SHELL_VERSION，
+ *    幾乎每次發布都會動到，所以也幾乎每次都要往上加一版。
  *  - MediaPipe（vendor/mediapipe/**，約 23MB）：故意不在 install 時下載，只在使用者第一次
- *    真的進入「分析」分頁並觸發動態載入時，第一次 fetch 到才快取起來。
+ *    真的進入「分析」分頁並觸發動態載入時，第一次 fetch 到才快取起來。版本號寫在 MEDIAPIPE_VERSION，
+ *    這組檔案幾乎不會變動（是原封不動 vendor 進來的），所以幾乎永遠不用動——
+ *    **絕對不要跟著 SHELL_VERSION 一起亂加**，不然使用者每次更新都要重新下載 23MB，
+ *    這正是我們踩過的雷：曾經兩個版本號共用同一個 CACHE_VERSION，導致每次 app 本體有改動
+ *    （幾乎每次發布都有），使用者就得重新下載一次整組 MediaPipe 模型，體感是「怎麼每次都要等那麼久」。
  *
- * 改版時只要有動到上面任何一個快取的檔案內容，就要把 CACHE_VERSION 往上加一版，
+ * 改版時只要有動到 SHELL_FILES 任何一個檔案的內容，就要把 SHELL_VERSION 往上加一版，
  * 不然使用者會一直拿到舊版的 index.html（這點也寫在 CLAUDE.md，避免之後忘記）。
+ * MEDIAPIPE_VERSION 只有在真的替換 vendor/mediapipe/** 底下的檔案內容時才需要往上加一版。
  */
-const CACHE_VERSION = 'v5';
-const SHELL_CACHE = `fitness-shell-${CACHE_VERSION}`;
-const MEDIAPIPE_CACHE = `fitness-mediapipe-${CACHE_VERSION}`;
+const SHELL_VERSION = 'v6';
+const MEDIAPIPE_VERSION = 'v1';
+const SHELL_CACHE = `fitness-shell-${SHELL_VERSION}`;
+const MEDIAPIPE_CACHE = `fitness-mediapipe-${MEDIAPIPE_VERSION}`;
 
 const SHELL_FILES = [
   './',

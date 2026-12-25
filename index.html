@@ -126,7 +126,7 @@
 /* ============================== 常數 ============================== */
 /* 每次發布（commit/push 到 main）都要把這個時間戳更新成當下時間，顯示在「設定」頁最下面，
    方便確認手機上的 App（尤其是被 sw.js 快取過之後）有沒有真的拿到最新版本。 */
-const APP_BUILD_TIME = '2026-12-25 12:32';
+const APP_BUILD_TIME = '2026-12-25 16:07';
 const CATEGORIES = ['胸','背','腿','肩','手臂','核心','有氧'];
 const EQUIPMENT = ['槓鈴','啞鈴','史密斯機','壺鈴','機械','自身體重','滑輪機','跑步機','飛輪車','划船機','登階機','無'];
 const DEFAULT_TAGS = ['測PR','力量組','跳躍力訓練日','恢復日','高強度'];
@@ -2209,8 +2209,9 @@ function instrumentMediapipeFetch(onBytes){
   };
   return () => { window.fetch = orig; };
 }
-App.copyAnalysisDebugLog = async function(){
-  const text = analysisDebugLog.join('\n') || '（目前沒有紀錄）';
+App.copyAnalysisDebugLog = async function(id){
+  const log = id ? (State.videoAnalyses.find(x=>x.id===id)?.debugLog || []) : analysisDebugLog;
+  const text = log.join('\n') || '（目前沒有紀錄）';
   try{
     await navigator.clipboard.writeText(text);
     App.toast('已複製除錯紀錄');
@@ -2407,6 +2408,7 @@ App.startAnalysisRun = async function(){
           create: `初始化偵測模型（${detail}）`,
           fallback: `${detail} 初始化逾時或失敗，改用 CPU 重試`,
           video: '準備影片',
+          'video-retry': '影片解碼較久，重試中',
         };
         currentPhaseText = labels[phase] || phase;
         logAnalysisDebug(`階段：${currentPhaseText}`, startedAt);
@@ -2443,6 +2445,7 @@ App.startAnalysisRun = async function(){
       },
       t: typedToPlainRounded(result.res.t, 3),
       skeleton: buildSkeletonFromResult(result.res),
+      debugLog: [...analysisDebugLog],
       link: null,
     };
     await dbPut('videoAnalyses', row);
@@ -2564,6 +2567,7 @@ function renderAnalysisResults(id){
           <tbody>${repsTableRows}</tbody>
         </table>
       </div>
+      <div class="text-2xs mt-2" style="color:var(--text2)">踝角偵測比髖/膝角容易受鞋款造型或器材（啞鈴、槓片）干擾而不準，建議以髖角、膝角為主要參考，踝角數字有疑慮時搭配下方影片回放肉眼確認。</div>
     </div>
   `;
   const repCards = a.reps.map(r => `
@@ -2620,6 +2624,7 @@ function renderAnalysisResults(id){
     <div class="font-bold text-sm mb-2" style="color:var(--text2)">每一下的紀錄</div>
     ${repCards}
 
+    ${a.debugLog && a.debugLog.length ? `<button class="btn btn-secondary w-full mt-2" onclick="App.copyAnalysisDebugLog('${a.id}')">📋 複製這次分析的除錯紀錄</button>` : ''}
     <button class="btn btn-danger w-full mt-2" onclick="App.deleteAnalysis('${a.id}')">刪除這筆分析</button>
   `);
 }
